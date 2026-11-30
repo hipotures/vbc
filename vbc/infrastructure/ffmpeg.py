@@ -11,6 +11,7 @@ import logging
 import time
 import threading
 import queue
+from collections import deque
 import shlex
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -26,6 +27,31 @@ FORMAT_EXTENSION_MAP = {
     "matroska": ".mkv",
     "mkv": ".mkv",
 }
+
+
+_OUTPUT_TAIL_LINES = 20
+_NOISE_MARKERS = ("Non-monotonic DTS", "Past duration")
+_REASON_MARKERS = ("error", "invalid", "failed", "changed", "not supported", "no such")
+_LOG_PREFIX_RE = re.compile(r"^(\[[^\]]+\]\s*)+")
+
+
+def _is_diagnostic_line(line: str) -> bool:
+    """FFmpeg output worth keeping for a failure report (no progress, no spam)."""
+    if not line or line.startswith(("frame=", "size=")):
+        return False
+    return not any(marker in line for marker in _NOISE_MARKERS)
+
+
+def _failure_reason(tail: "deque[str]") -> Optional[str]:
+    """First line of the output tail that names the cause, without the [ctx @ 0x..] prefix."""
+    for line in tail:
+        lower = line.lower()
+        if lower.startswith("conversion failed"):
+            continue
+        if any(marker in lower for marker in _REASON_MARKERS):
+            reason = _LOG_PREFIX_RE.sub("", line).strip()
+            return reason[:200] if reason else None
+    return None
 
 
 def _split_args(args: List[str]) -> List[str]:
@@ -392,13 +418,15 @@ class FFmpegAdapter:
         if request is None:
             raise ValueError("Multipart command requires metadata request context")
 
+        # No -reinit_filter 0: live recordings change resolution mid-stream
+        # (e.g. 640x1280 -> 720x1280). Without a filter graph rebuild FFmpeg
+        # stops at the first new-size frame (exit 234, EINVAL); with it,
+        # scale/pad bring every frame back to the target size.
         cmd = [
             "ffmpeg",
             "-y",
             "-filter_buffered_frames",
             "2048",
-            "-reinit_filter",
-            "0",
         ]
         cmd.extend(["-avoid_negative_ts", "make_zero"])
         # Each part is opened twice: once for video, once for audio. With one
@@ -886,6 +914,7 @@ class FFmpegAdapter:
         gpu_unavailable_error = False
         gpu_unavailable_detail: Optional[str] = None
         color_error = False
+        output_tail: "deque[str]" = deque(maxlen=_OUTPUT_TAIL_LINES)
 
         output_queue: "queue.Queue[Optional[str]]" = queue.Queue()
 
@@ -937,6 +966,8 @@ class FFmpegAdapter:
 
                 line_stripped = line.strip()
                 line_lower = line.lower()
+                if _is_diagnostic_line(line_stripped):
+                    output_tail.append(line_stripped)
 
                 if (
                     "Hardware is lacking required capabilities" in line
@@ -1043,7 +1074,17 @@ class FFmpegAdapter:
                 self.logger.info(f"FFMPEG_END: {filename} status={job.status.value} elapsed={elapsed:.2f}s (with colorfix)")
         elif process.returncode != 0 or color_error:
             job.status = JobStatus.FAILED
-            job.error_message = f"ffmpeg exited with code {process.returncode}"
+            reason = _failure_reason(output_tail)
+            job.error_message = f"ffmpeg exited with code {process.returncode}" + (
+                f": {reason}" if reason else ""
+            )
+            if output_tail:
+                self.logger.warning(
+                    "FFMPEG_FAILED_OUTPUT: %s rc=%s\n%s",
+                    filename,
+                    process.returncode,
+                    "\n".join(output_tail),
+                )
             # Cleanup tmp file on error
             if tmp_path.exists():
                 tmp_path.unlink()
